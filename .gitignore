@@ -1,0 +1,97 @@
+# ============================================================
+# 根目录 .gitignore — 覆盖所有子项目
+# ============================================================
+
+# ---------- 环境变量 / 密钥（绝对禁止提交） ----------
+.env
+.env.*
+!.env.example
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+*.whl
+pip-log.txt
+pip-delete-this-directory.txt
+.Python
+develop-eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.manifest
+*.spec
+
+# ---------- 虚拟环境 ----------
+venv/
+.venv/
+env/
+ENV/
+
+# ---------- Django ----------
+db.sqlite3
+db.sqlite3-journal
+/static/
+/staticfiles/
+/media/
+celerybeat-schedule
+celerybeat.pid
+
+# ---------- 导出文件（生成的导出文件，非代码） ----------
+# 注意：不能用 exports/ 通配，否则会忽略 backend/apps/exports/ 代码目录
+/exports/
+/backend/exports/
+
+# ---------- 日志 ----------
+logs/
+*.log
+
+# ---------- 测试 / 覆盖率 ----------
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+.hypothesis/
+.tox/
+.nox/
+
+# ---------- IDE ----------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ---------- mypy / type checking ----------
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pytype/
+
+# ---------- Node (如有前端子项目) ----------
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnp.*
+.yarn/
+
+# ---------- Docker ----------
+docker-compose.override.yml
+
+# ---------- OS ----------
+*.bak
+*.tmp
+*.temp

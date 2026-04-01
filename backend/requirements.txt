@@ -1,0 +1,46 @@
+# Django core
+Django==4.2.17
+djangorestframework==3.14.0
+djangorestframework-simplejwt==5.3.1
+django-filter==23.5
+django-cors-headers==4.3.1
+
+# API Documentation
+drf-spectacular==0.27.1
+
+# Database
+mysqlclient==2.2.4
+# 注意：mysqlclient 需要系统级 MySQL 开发库
+# macOS: brew install mysql pkg-config
+# Ubuntu/Debian: apt-get install -y default-libmysqlclient-dev pkg-config
+
+# Environment & Config
+python-dotenv==1.0.1
+
+# Cache & Async
+redis==5.0.8
+django-redis==5.4.0
+celery[redis]==5.3.6
+
+# Export
+openpyxl==3.1.5
+
+# Password hashing (Argon2)
+argon2-cffi==23.1.0
+
+# Security
+cryptography==42.0.8
+
+# Production WSGI
+gunicorn==22.0.0
+
+# Testing
+pytest==7.4.4
+pytest-django==4.7.0
+factory-boy==3.3.1
+
+# Logging & Monitoring
+structlog==23.3.0
+
+# Security Scanning
+pip-audit==2.7.3

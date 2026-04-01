@@ -1,0 +1,82 @@
+# ============================================================
+# 主播/视频公会状态采集与报表系统 — Docker Compose
+# 使用方式: docker compose up --build -d
+# ============================================================
+
+services:
+  # ---- Redis ----
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ---- Django API ----
+  web:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: server
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./backend/.env
+    environment:
+      - CACHE_REDIS_URL=redis://redis:6379/1
+      - CELERY_BROKER_URL=redis://redis:6379/2
+    volumes:
+      - export_files:/app/exports
+      - app_logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ---- Celery Worker ----
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: worker
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      - CACHE_REDIS_URL=redis://redis:6379/1
+      - CELERY_BROKER_URL=redis://redis:6379/2
+    volumes:
+      - export_files:/app/exports
+      - app_logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ---- Celery Beat ----
+  beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: beat
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      - CACHE_REDIS_URL=redis://redis:6379/1
+      - CELERY_BROKER_URL=redis://redis:6379/2
+    volumes:
+      - app_logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  export_files:
+  app_logs:

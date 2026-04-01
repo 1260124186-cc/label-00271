@@ -71,7 +71,7 @@ class KeysetPagination(BasePagination):
         1. 解析 page_size
         2. 检测是否有自定义排序（queryset 已被视图层 order_by）
         3. 默认模式：双字段游标 (cursor_field, id)
-        4. 自定义排序模式：id-only 游标
+        4. 自定义排序模式：多字段游标，基于实际排序字段
         5. 多取一条判断 has_next
         """
         self.request = request
@@ -84,45 +84,39 @@ class KeysetPagination(BasePagination):
             pass
 
         # --- 检测自定义排序 ---
-        # 如果视图层通过 ordering 参数设置了排序，queryset.query.order_by 会非空
         custom_ordering = request.query_params.get('ordering', '').strip()
         self._custom_sort = bool(custom_ordering)
+
+        # --- 解析排序字段 ---
+        if self._custom_sort:
+            # 自定义排序模式：解析排序字段
+            ordering_fields = [f.strip() for f in custom_ordering.split(',') if f.strip()]
+            self._ordering = []
+            for field in ordering_fields:
+                if field.startswith('-'):
+                    self._ordering.append((field[1:], 'desc'))
+                else:
+                    self._ordering.append((field, 'asc'))
+            # 追加 id 保证稳定排序（如果还没有 id 排序）
+            has_id_order = any(f[0] == 'id' for f in self._ordering)
+            if not has_id_order:
+                self._ordering.append(('id', 'desc'))
+                ordering_fields.append('-id')
+            # 应用排序
+            queryset = queryset.order_by(*ordering_fields)
+        else:
+            # 默认模式：双字段游标
+            self._ordering = [(self.cursor_field, 'desc'), ('id', 'desc')]
+            queryset = queryset.order_by(f'-{self.cursor_field}', '-id')
 
         # --- 解析游标 ---
         cursor_str = request.query_params.get(self.cursor_param)
 
-        if self._custom_sort:
-            # 自定义排序模式：queryset 已被视图层排序
-            # 追加 id 保证稳定排序（如果还没有 id 排序）
-            current_order = queryset.query.order_by
-            if current_order and not any(f in current_order for f in ('id', '-id')):
-                queryset = queryset.order_by(*current_order, '-id')
-            elif not current_order:
-                queryset = queryset.order_by('-id')
-
-            # id-only 游标过滤
-            if cursor_str:
-                cursor_data = self._decode_cursor(cursor_str)
-                if cursor_data and 'id' in cursor_data:
-                    queryset = queryset.filter(id__lt=cursor_data['id'])
-        else:
-            # 默认模式：双字段游标
-            if cursor_str:
-                cursor_data = self._decode_cursor(cursor_str)
-                if cursor_data:
-                    cursor_value = cursor_data['v']
-                    cursor_id = cursor_data['id']
-                    queryset = queryset.filter(
-                        **{f'{self.cursor_field}__lte': cursor_value}
-                    ).exclude(
-                        **{
-                            f'{self.cursor_field}': cursor_value,
-                            'id__gte': cursor_id,
-                        }
-                    )
-
-            # 默认排序
-            queryset = queryset.order_by(f'-{self.cursor_field}', '-id')
+        if cursor_str:
+            cursor_data = self._decode_cursor(cursor_str)
+            if cursor_data and 'values' in cursor_data:
+                # 基于排序字段构建过滤条件
+                queryset = self._apply_cursor_filter(queryset, cursor_data['values'])
 
         # --- 多取一条判断 has_next ---
         results = list(queryset[:self.page_size + 1])
@@ -133,19 +127,53 @@ class KeysetPagination(BasePagination):
         # --- 生成下一页游标 ---
         if self.has_next and results:
             last = results[-1]
-            if self._custom_sort:
-                # 自定义排序模式：id-only 游标
-                self.next_cursor = self._encode_cursor(str(last.id), last.id)
-            else:
-                # 默认模式：双字段游标
-                cursor_val = getattr(last, self.cursor_field)
-                if hasattr(cursor_val, 'isoformat'):
-                    cursor_val = cursor_val.isoformat()
-                self.next_cursor = self._encode_cursor(str(cursor_val), last.id)
+            # 收集所有排序字段的值
+            cursor_values = []
+            for field_name, _ in self._ordering:
+                val = getattr(last, field_name)
+                if hasattr(val, 'isoformat'):
+                    val = val.isoformat()
+                cursor_values.append(val)
+            self.next_cursor = self._encode_cursor(cursor_values)
         else:
             self.next_cursor = None
 
         return results
+
+    def _apply_cursor_filter(self, queryset, cursor_values):
+        """基于多列排序构建游标过滤条件"""
+        # 构建 OR 条件：(a < v) OR (a == v AND b < w) OR ...
+        q_filters = None
+        current_eq_filters = None
+
+        for i, (field_name, direction) in enumerate(self._ordering):
+            if i >= len(cursor_values):
+                break
+
+            val = cursor_values[i]
+            # 构建当前字段的比较条件
+            if direction == 'desc':
+                lt_filter = {f'{field_name}__lt': val}
+                eq_filter = {field_name: val}
+            else:
+                lt_filter = {f'{field_name}__gt': val}
+                eq_filter = {field_name: val}
+
+            if i == 0:
+                # 第一个字段：直接使用 lt 条件
+                from django.db.models import Q
+                q_filters = Q(**lt_filter)
+                current_eq_filters = Q(**eq_filter)
+            else:
+                # 后续字段：(前面都 eq) AND 当前 lt
+                from django.db.models import Q
+                q_filters = q_filters | (current_eq_filters & Q(**lt_filter))
+                current_eq_filters = current_eq_filters & Q(**eq_filter)
+
+        if q_filters is not None:
+            queryset = queryset.filter(q_filters)
+
+        return queryset
 
     def get_paginated_response(self, data):
         """构造分页响应"""
@@ -160,11 +188,11 @@ class KeysetPagination(BasePagination):
             },
         })
 
-    def _encode_cursor(self, value, record_id):
+    def _encode_cursor(self, values):
         """编码游标：JSON → Base64 + HMAC 签名"""
-        payload = json.dumps({'v': value, 'id': record_id}, separators=(',', ':'))
+        payload = json.dumps({'values': values}, separators=(',', ':'))
         sig = self._sign(payload)
-        full = json.dumps({'v': value, 'id': record_id, 'sig': sig}, separators=(',', ':'))
+        full = json.dumps({'values': values, 'sig': sig}, separators=(',', ':'))
         return base64.urlsafe_b64encode(full.encode()).decode()
 
     def _decode_cursor(self, cursor_str):

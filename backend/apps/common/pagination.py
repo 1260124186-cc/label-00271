@@ -1,13 +1,16 @@
 """
 Keyset Pagination（游标分页）— 禁止 offset 深分页
 支持 (cursor_field, id) 双字段游标，游标加密签名防篡改
-支持自定义排序字段（排序模式下使用 id-only 游标）
+支持自定义排序字段（排序模式下使用多字段游标）
 
 原理：
     传统 OFFSET 分页在深页码时性能急剧下降（MySQL 需要扫描并丢弃前 N 行），
     Keyset 分页通过记住上一页最后一条记录的排序字段值和 ID，
-    利用 WHERE (cursor_field, id) < (last_value, last_id) 直接定位，
+    利用 WHERE (a, b, c) < (v1, v2, v3) 元组比较直接定位，
     配合索引可以做到 O(1) 翻页。
+
+    ✅ 修复说明：自定义排序时必须使用与排序条件完全对应的多字段游标，
+    不能仅使用 id-only 游标，否则会导致漏数/重数。
 
 两种模式：
     1. 默认模式（无 ordering 参数）：
@@ -16,8 +19,8 @@ Keyset Pagination（游标分页）— 禁止 offset 深分页
 
     2. 自定义排序模式（有 ordering 参数）：
        按用户指定字段排序，末尾追加 id 保证稳定排序
-       使用 id-only 游标（WHERE id < last_id）
-       → 灵活排序，性能略低但避免了 OFFSET
+       使用多字段游标，过滤条件与排序条件完全对应
+       → 灵活排序，无漏数/重数问题
 
 安全：
     游标值使用 JSON + Base64 编码，并附加 HMAC-SHA256 签名。
@@ -71,7 +74,7 @@ class KeysetPagination(BasePagination):
         1. 解析 page_size
         2. 检测是否有自定义排序（queryset 已被视图层 order_by）
         3. 默认模式：双字段游标 (cursor_field, id)
-        4. 自定义排序模式：id-only 游标
+        4. 自定义排序模式：多字段游标，与排序条件完全对应
         5. 多取一条判断 has_next
         """
         self.request = request
@@ -94,19 +97,47 @@ class KeysetPagination(BasePagination):
         if self._custom_sort:
             # 自定义排序模式：queryset 已被视图层排序
             # 追加 id 保证稳定排序（如果还没有 id 排序）
-            current_order = queryset.query.order_by
+            current_order = list(queryset.query.order_by)
             if current_order and not any(f in current_order for f in ('id', '-id')):
-                queryset = queryset.order_by(*current_order, '-id')
+                current_order.append('-id')
+                queryset = queryset.order_by(*current_order)
             elif not current_order:
+                current_order = ['-id']
                 queryset = queryset.order_by('-id')
 
-            # id-only 游标过滤
+            self._order_fields = current_order
+
+            # 多字段游标过滤 - 与排序条件完全对应
             if cursor_str:
                 cursor_data = self._decode_cursor(cursor_str)
-                if cursor_data and 'id' in cursor_data:
-                    queryset = queryset.filter(id__lt=cursor_data['id'])
+                if cursor_data and 'orders' in cursor_data:
+                    # 使用 Q 对象构造多字段 Keyset 过滤条件
+                    from django.db.models import Q
+                    condition = Q()
+                    # 逐步构建 (a, b, c) < (v1, v2, v3) 的逻辑
+                    for i, order_field in enumerate(current_order):
+                        field = order_field.lstrip('-')
+                        descending = order_field.startswith('-')
+                        value = cursor_data['orders'][i]
+
+                        # 前面所有字段都相等的前提下，当前字段做比较
+                        eq_conditions = {}
+                        for j in range(i):
+                            prev_field = current_order[j].lstrip('-')
+                            prev_value = cursor_data['orders'][j]
+                            eq_conditions[prev_field] = prev_value
+
+                        if descending:
+                            op = 'lt'
+                        else:
+                            op = 'gt'
+
+                        condition |= Q(**eq_conditions, **{f'{field}__{op}': value})
+
+                    queryset = queryset.filter(condition)
         else:
             # 默认模式：双字段游标
+            self._order_fields = [f'-{self.cursor_field}', '-id']
             if cursor_str:
                 cursor_data = self._decode_cursor(cursor_str)
                 if cursor_data:
@@ -134,8 +165,15 @@ class KeysetPagination(BasePagination):
         if self.has_next and results:
             last = results[-1]
             if self._custom_sort:
-                # 自定义排序模式：id-only 游标
-                self.next_cursor = self._encode_cursor(str(last.id), last.id)
+                # 自定义排序模式：保存所有排序字段的值
+                order_values = []
+                for order_field in self._order_fields:
+                    field = order_field.lstrip('-')
+                    val = getattr(last, field)
+                    if hasattr(val, 'isoformat'):
+                        val = val.isoformat()
+                    order_values.append(val)
+                self.next_cursor = self._encode_cursor_custom(order_values)
             else:
                 # 默认模式：双字段游标
                 cursor_val = getattr(last, self.cursor_field)
@@ -161,14 +199,21 @@ class KeysetPagination(BasePagination):
         })
 
     def _encode_cursor(self, value, record_id):
-        """编码游标：JSON → Base64 + HMAC 签名"""
+        """编码默认模式游标：JSON → Base64 + HMAC 签名"""
         payload = json.dumps({'v': value, 'id': record_id}, separators=(',', ':'))
         sig = self._sign(payload)
         full = json.dumps({'v': value, 'id': record_id, 'sig': sig}, separators=(',', ':'))
         return base64.urlsafe_b64encode(full.encode()).decode()
 
+    def _encode_cursor_custom(self, order_values):
+        """编码自定义排序模式游标：保存所有排序字段的值"""
+        payload = json.dumps({'orders': order_values}, separators=(',', ':'))
+        sig = self._sign(payload)
+        full = json.dumps({'orders': order_values, 'sig': sig}, separators=(',', ':'))
+        return base64.urlsafe_b64encode(full.encode()).decode()
+
     def _decode_cursor(self, cursor_str):
-        """解码并验证游标签名"""
+        """解码并验证游标签名，兼容两种游标格式"""
         try:
             raw = base64.urlsafe_b64decode(cursor_str.encode())
             data = json.loads(raw)
